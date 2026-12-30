@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard - Alumnx AI Assistant</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0 auto; max-width: 1200px; padding: 24px; font-family: "Segoe UI", Arial, sans-serif; font-size: 15px; line-height: 1.5; background: #f4f6f5; color: #191919; }
+    header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 24px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    h3 { margin: 0; font-size: 14px; }
+    p { margin: 0; }
+    a { color: #0a6ebd; }
+    .note { color: #666; font-size: 13px; }
+    .card, .tile, #login { background: white; border: 1px solid #e4e6e6; border-radius: 10px; padding: 18px 20px; }
+    #login { max-width: 340px; margin: 12vh auto; display: grid; gap: 10px; }
+    #login input { font: inherit; padding: 9px 12px; border: 1px solid #b9bfbf; border-radius: 6px; }
+    #login button { font: inherit; padding: 10px; border: none; border-radius: 6px; background: #008069; color: white; cursor: pointer; }
+    #tiles, .grid { display: grid; gap: 16px; margin-bottom: 16px; }
+    #tiles { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+    .grid { grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
+    .tile strong { display: block; font-size: 27px; line-height: 1.3; }
+
+    .bar { display: grid; grid-template-columns: 190px 1fr; gap: 12px; align-items: center; padding: 5px 0; font-size: 14px; }
+    .bar div { display: flex; align-items: center; gap: 8px; }
+    .bar i { height: 18px; min-width: 2px; background: #257de0; border-radius: 0 4px 4px 0; }
+    .moods { margin-bottom: 18px; }
+    .split { display: flex; gap: 2px; margin: 6px 0; }
+    .split div { height: 28px; min-width: 6px; padding: 4px 8px; border-radius: 4px; font-size: 13px; }
+    .happy { background: #257de0; color: white; }
+    .neutral { background: #b4b4b4; }
+    .not_happy { background: #ec4647; }
+    .key { display: inline-block; width: 10px; height: 10px; margin: 0 5px 0 0; border-radius: 2px; }
+    .legend span { margin-right: 16px; }
+
+    details { border-top: 1px solid #e4e6e6; padding: 10px 0; }
+    summary { cursor: pointer; }
+    .reply { margin: 10px 0 18px 18px; }
+    .tag { display: inline-block; margin: 4px 6px 4px 0; padding: 1px 10px; border: 1px solid #d5d9d9; border-radius: 10px; font-size: 13px; }
+    .human { border: 2px solid #008069; font-weight: 600; }
+    .ai { border: 1px dashed #777; }
+    .wide { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 14px; }
+    th { color: #666; font-weight: normal; }
+    th, td { padding: 5px 8px 5px 0; border-top: 1px solid #e4e6e6; text-align: left; }
+    ul { margin: 0; padding-left: 20px; }
+    @media (max-width: 600px) { body { padding: 14px; } .bar { grid-template-columns: 120px 1fr; } }
+  </style>
+</head>
+<body>
+  <header><h1>Dashboard</h1><a href="/">Back to chat</a></header>
+
+  <form id="login">
+    <label for="password">Dashboard password</label>
+    <input id="password" type="password" required>
+    <button>Open</button>
+    <p id="problem" role="alert"></p>
+  </form>
+
+  <main id="report" hidden>
+    <div id="tiles"></div>
+    <div class="grid">
+      <section class="card"><h2>What people ask about</h2><div id="types"></div></section>
+      <section class="card"><h2>How people feel</h2><div id="feelings"></div></section>
+      <section class="card"><h2>Cost of each step</h2><div id="steps"></div></section>
+      <section class="card">
+        <h2>Questions the app couldn't answer</h2><div id="unanswered"></div>
+        <h2 style="margin-top:20px">Recent errors</h2><div id="errors"></div>
+      </section>
+    </div>
+    <section class="card">
+      <h2>Every chat, step by step</h2>
+      <p class="note">Open a chat to see how each reply was made.</p>
+      <div id="chats"></div>
+    </section>
+    <p class="note" style="margin-top:12px">Costs are estimates in US dollars, from Google's price list.</p>
+  </main>
+
+  <script>
+    const find = (id) => document.getElementById(id);
+    const MOODS = { happy: "😊 Happy", neutral: "😐 Neutral", not_happy: "🙁 Not happy" };
+    const dollars = (value) => "$" + value.toFixed(value < 0.1 ? 5 : 2);
+    const tokens = (row) => (row.input_tokens + row.output_tokens).toLocaleString();
+    const when = (time) => new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+
+    // Makes an element. Text is added as plain text, so a message can never run as code.
+    function make(tag, className = "", ...content) {
+      const element = document.createElement(tag);
+      element.className = className;
+      element.append(...content);
+      return element;
+    }
+    const empty = (text) => make("p", "note", text);
+
+    function tile(value, label) {
+      return make("div", "tile", make("strong", "", value), make("span", "note", label));
+    }
+
+    // One bar for each row. The longest bar is the biggest number.
+    function bars(rows, format) {
+      if (!rows.length) return [empty("Nothing yet.")];
+      const biggest = Math.max(...rows.map(([, value]) => value)) || 1;
+      return rows.map(([label, value]) => {
+        const fill = make("i");
+        fill.style.width = (value / biggest) * 75 + "%";
+        const row = make("div", "bar", make("span", "", label), make("div", "", fill, format(value)));
+        row.title = label + ": " + format(value);
+        return row;
+      });
+    }
+
+    // One bar split into happy, neutral and not happy
+    function moodBar(title, note, counts) {
+      const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+      const split = make("div", "split");
+      for (const [mood, count] of Object.entries(counts)) {
+        if (!count) continue;
+        const part = make("div", mood, count / total > 0.1 ? String(count) : "");
+        part.style.flex = count + " 1 0";
+        part.title = `${MOODS[mood]}: ${count} of ${total}`;
+        split.append(part);
+      }
+      const numbers = Object.entries(counts).map(([mood, count]) => `${MOODS[mood]} ${count}`).join("   ");
+      return make("div", "moods", make("h3", "", `${title} (${total})`), make("p", "note", note),
+        total ? split : empty("Nothing yet."), make("p", "note", numbers));
+    }
+
+    function legend() {
+      return make("p", "note legend", ...Object.entries(MOODS).map(([mood, label]) =>
+        make("span", "", make("i", "key " + mood), label)));
+    }
+
+    function usageTable(rows) {
+      const table = make("table", "", make("tr", "", ...["Step", "Input tokens", "Output tokens", "Cost"].map((text) => make("th", "", text))));
+      rows.forEach((row) => table.append(make("tr", "",
+        ...[row.step, row.input_tokens.toLocaleString(), row.output_tokens.toLocaleString(), dollars(row.cost)].map((text) => make("td", "", text)))));
+      return make("div", "wide", table);
+    }
+
+    // Shows the user's own feedback if there is any, and Gemini's guess if not
+    function moodTag(reply) {
+      if (reply.feedback) return make("span", "tag human", `${MOODS[reply.feedback]} · Human Provided`);
+      if (reply.mood) return make("span", "tag ai", `${MOODS[reply.mood]} · AI Evaluated`);
+      return make("span", "tag", "Mood not checked");
+    }
+
+    function replyStory(reply) {
+      const box = make("div", "reply", make("p", "", make("strong", "", reply.question)),
+        make("span", "tag", reply.question_type ?? "Type not checked"), moodTag(reply));
+      if (reply.seconds !== null) box.append(make("span", "tag", reply.seconds.toFixed(1) + " seconds"));
+      if (!reply.feedback && reply.mood_reason) box.append(make("p", "note", "Why: " + reply.mood_reason));
+      reply.trace.forEach((step) => box.append(make("p", "note", `🔧 ${step.tool}: ${step.input} → ${step.found}`)));
+      box.append(usageTable(reply.usage));
+      return box;
+    }
+
+    function chatRow(chat) {
+      const summary = make("summary", "", chat.title + " ", make("span", "note",
+        `${when(chat.updated_at)} · ${chat.replies.length} ${chat.replies.length === 1 ? "reply" : "replies"} · ${tokens(chat)} tokens · ${dollars(chat.cost)}`));
+      return make("details", "", summary, ...chat.replies.map(replyStory));
+    }
+
+    function show(report) {
+      const rated = Object.values(report.human).reduce((sum, count) => sum + count, 0);
+      find("tiles").replaceChildren(
+        tile(String(report.chats), "Chats"),
+        tile(String(report.questions), "Questions"),
+        tile(rated ? Math.round(report.human.happy / rated * 100) + "%" : "-", rated ? `Happy, from ${rated} button taps` : "No button taps yet"),
+        tile(report.average_seconds === null ? "-" : report.average_seconds.toFixed(1) + " s", "Average reply time"),
+        tile(tokens(report.total), "Tokens"),
+        tile(dollars(report.total.cost), "Estimated cost"));
+      find("types").replaceChildren(...bars(report.question_types, String));
+      find("feelings").replaceChildren(
+        moodBar("Human Provided", "The user tapped a button.", report.human),
+        moodBar("AI Evaluated", "Nobody tapped, so Gemini estimated the mood.", report.ai), legend());
+      find("steps").replaceChildren(...bars(report.steps.map((step) => [step.step, step.cost]), dollars), usageTable(report.steps));
+      find("unanswered").replaceChildren(report.unanswered.length
+        ? make("ul", "", ...report.unanswered.map((question) => make("li", "", question))) : empty("None so far."));
+      find("errors").replaceChildren(report.errors.length
+        ? make("ul", "", ...report.errors.map((error) => make("li", "", `${when(error.created_at)}: ${error.place} (${error.problem})`))) : empty("None so far."));
+      find("chats").replaceChildren(...(report.chat_rows.length ? report.chat_rows.map(chatRow) : [empty("No chats yet.")]));
+      find("login").hidden = true;
+      find("report").hidden = false;
+    }
+
+    find("login").onsubmit = async (event) => {
+      event.preventDefault();
+      find("problem").textContent = "";
+      try {
+        const response = await fetch("/report", { headers: { "X-Password": find("password").value } });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail);
+        show(data);
+      } catch (error) {
+        find("problem").textContent = error.message;
+      }
+    };
+  </script>
+</body>
+</html>

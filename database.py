@@ -1,4 +1,4 @@
-"""Saves chats, messages and token counts in one file, so nothing is lost on a refresh."""
+"""Saves everything in one file: chats, tokens, feedback and errors."""
 import json
 import sqlite3
 import uuid
@@ -18,7 +18,21 @@ CREATE TABLE IF NOT EXISTS usage (
     input_tokens INTEGER, output_tokens INTEGER, cost REAL, created_at TEXT);
 CREATE TABLE IF NOT EXISTS profiles (
     user_id TEXT PRIMARY KEY, profile TEXT);
+CREATE TABLE IF NOT EXISTS errors (
+    id TEXT PRIMARY KEY, place TEXT, problem TEXT, created_at TEXT);
 """
+
+# Columns added after Step 6. Older files get them automatically.
+NEW_COLUMNS = {
+    "jobs": "TEXT DEFAULT '[]'",   # job cards shown with the reply
+    "trace": "TEXT DEFAULT '[]'",  # which tools the agent used, and what they found
+    "seconds": "REAL",             # how long the reply took
+    "feedback": "TEXT",            # Human Provided: the button the user tapped
+    "mood": "TEXT",                # AI Evaluated: the mood Gemini estimated
+    "mood_reason": "TEXT",
+    "question_type": "TEXT",
+    "answered": "INTEGER",         # 0 if the app had to say "I don't have that information"
+}
 
 
 def new_id():
@@ -30,7 +44,7 @@ def now():
 
 
 def connect():
-    connection = sqlite3.connect(FILE)
+    connection = sqlite3.connect(FILE, timeout=15)
     connection.row_factory = sqlite3.Row  # lets us read columns by name
     return connection
 
@@ -40,13 +54,21 @@ def read(sql, values=()):
         return [dict(row) for row in connection.execute(sql, values)]
 
 
-def create_tables():
-    with closing(connect()) as connection:
-        connection.executescript(TABLES)
-        columns = [row["name"] for row in connection.execute("PRAGMA table_info(messages)")]
-        if "jobs" not in columns:  # your file from Step 6 doesn't have this column yet
-            connection.execute("ALTER TABLE messages ADD COLUMN jobs TEXT DEFAULT '[]'")
+def write(sql, values=()):
+    with closing(connect()) as connection, connection:
+        return connection.execute(sql, values).rowcount  # how many rows changed
 
+
+def create_tables():
+    with closing(connect()) as connection, connection:
+        connection.executescript(TABLES)
+        existing = [row["name"] for row in connection.execute("PRAGMA table_info(messages)")]
+        for name, kind in NEW_COLUMNS.items():
+            if name not in existing:
+                connection.execute(f"ALTER TABLE messages ADD COLUMN {name} {kind}")
+
+
+# --- Chats ---
 
 def list_chats(user_id):
     return read("SELECT id, title FROM chats WHERE user_id = ? ORDER BY updated_at DESC", (user_id,))
@@ -58,7 +80,8 @@ def owns_chat(user_id, chat_id):
 
 def get_messages(chat_id):
     """All messages of one chat, oldest first, each with the tokens it used."""
-    messages = read("SELECT id, role, text, jobs, created_at FROM messages WHERE chat_id = ? ORDER BY created_at", (chat_id,))
+    messages = read("SELECT id, role, text, jobs, feedback, created_at FROM messages "
+                    "WHERE chat_id = ? ORDER BY created_at", (chat_id,))
     usage = read("SELECT message_id, step, input_tokens, output_tokens, cost FROM usage "
                  "WHERE chat_id = ? ORDER BY created_at", (chat_id,))
     for message in messages:
@@ -67,8 +90,16 @@ def get_messages(chat_id):
     return messages
 
 
-def save_turn(user_id, chat_id, question, reply, jobs, usage):
-    """Save the question, the reply and its tokens together. Starts a new chat if needed."""
+USAGE_SQL = "INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+
+
+def usage_row(chat_id, message_id, row):
+    return (new_id(), chat_id, message_id, row["step"], row["model"],
+            row["input_tokens"], row["output_tokens"], row["cost"], now())
+
+
+def save_turn(user_id, chat_id, question, reply, seconds):
+    """Save the question and the reply together. Starts a new chat if needed."""
     reply_id = new_id()
     with closing(connect()) as connection, connection:  # all of it is saved, or none of it
         if chat_id is None:
@@ -76,21 +107,39 @@ def save_turn(user_id, chat_id, question, reply, jobs, usage):
             connection.execute("INSERT INTO chats VALUES (?, ?, ?, ?)", (chat_id, user_id, question[:50], now()))
         connection.execute("INSERT INTO messages (id, chat_id, role, text, created_at) VALUES (?, ?, ?, ?, ?)",
                            (new_id(), chat_id, "user", question, now()))
-        connection.execute("INSERT INTO messages (id, chat_id, role, text, jobs, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                           (reply_id, chat_id, "bot", reply, json.dumps(jobs), now()))
-        for row in usage:
-            connection.execute("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                               (new_id(), chat_id, reply_id, row["step"], row["model"],
-                                row["input_tokens"], row["output_tokens"], row["cost"], now()))
+        connection.execute("INSERT INTO messages (id, chat_id, role, text, jobs, trace, seconds, created_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (reply_id, chat_id, "bot", reply["text"], json.dumps(reply["jobs"]),
+                            json.dumps(reply["trace"]), seconds, now()))
+        connection.executemany(USAGE_SQL, [usage_row(chat_id, reply_id, row) for row in reply["usage"]])
         connection.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now(), chat_id))
-    return chat_id
+    return chat_id, reply_id
 
+
+# --- Feedback and mood. They are kept in separate columns, so one never replaces the other ---
+
+def save_feedback(user_id, message_id, feedback):
+    """Returns False if this is not a reply in one of the user's own chats."""
+    return write("UPDATE messages SET feedback = ? WHERE id = ? AND role = 'bot' "
+                 "AND chat_id IN (SELECT id FROM chats WHERE user_id = ?)", (feedback, message_id, user_id)) == 1
+
+
+def save_review(chat_id, message_id, review, usage):
+    write("UPDATE messages SET mood = ?, mood_reason = ?, question_type = ?, answered = ? WHERE id = ?",
+          (review["mood"], review["mood_reason"], review["question_type"], int(review["answered"]), message_id))
+    write(USAGE_SQL, usage_row(chat_id, message_id, usage))
+
+
+def save_error(place, problem):
+    write("INSERT INTO errors VALUES (?, ?, ?, ?)", (new_id(), place, problem, now()))
+
+
+# --- Resume profile ---
 
 def save_profile(user_id, profile):
     """Keep the skills and experience from a resume. The file and contact details are not saved."""
-    with closing(connect()) as connection, connection:
-        connection.execute("INSERT INTO profiles VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET profile = excluded.profile",
-                           (user_id, json.dumps(profile)))
+    write("INSERT INTO profiles VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET profile = excluded.profile",
+          (user_id, json.dumps(profile)))
 
 
 def get_profile(user_id):

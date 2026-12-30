@@ -36,6 +36,10 @@
     .job p { margin: 4px 0; }
     .job .small { color: #5b6970; }
     a { color: #0a6ebd; }
+    .feedback { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: #5b6970; white-space: normal; }
+    .feedback button { padding: 3px 9px; border: 1px solid #d9dee0; border-radius: 12px; background: white; color: #111b21; }
+    .feedback button.chosen { background: #d9fdd3; border-color: #008069; font-weight: 600; }
+    aside a { margin-top: auto; padding: 14px; font-size: 14px; }
     details { margin-top: 4px; font-size: 12px; color: #5b6970; white-space: normal; }
     summary { cursor: pointer; }
     td, th { padding: 2px 10px 2px 0; text-align: left; font-weight: normal; }
@@ -62,6 +66,7 @@
     <aside>
       <header>Chats <button id="new" type="button">+ New chat</button></header>
       <div id="list"></div>
+      <a href="/dashboard">Dashboard</a>
     </aside>
     <main>
       <header>
@@ -136,11 +141,36 @@
       return card;
     }
 
+    const MOODS = { happy: "😊 Happy", neutral: "😐 Neutral", not_happy: "🙁 Not happy" };
+
+    function feedbackButtons(message) {
+      const row = make("div", "How was this reply?", "feedback");
+      for (const [mood, label] of Object.entries(MOODS)) {
+        const button = make("button", label, message.feedback === mood ? "chosen" : "");
+        button.type = "button";
+        button.onclick = async () => {
+          try {
+            await ask("/feedback/" + message.id, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ feedback: mood })
+            });
+            row.querySelectorAll("button").forEach((other) => other.classList.toggle("chosen", other === button));
+          } catch (error) {
+            row.firstChild.textContent = error.message;
+          }
+        };
+        row.append(button);
+      }
+      return row;
+    }
+
     function addBubble(text, who, message) {
       const bubble = make("div", text, "bubble " + who);
       if (message) {
         bubble.append(...message.jobs.map(jobCard));
         bubble.append(make("time", new Date(message.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })));
+        if (who === "bot") bubble.append(feedbackButtons(message));
         if (message.usage.length) bubble.append(usageDetails(message.usage));
       }
       messages.append(bubble);

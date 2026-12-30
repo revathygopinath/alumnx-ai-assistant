@@ -1,9 +1,12 @@
 """The web server: connects the chat page, the agent and the database."""
+import hmac
+import os
 import re
 import time
 from pathlib import Path
+from typing import Literal
 
-from fastapi import Cookie, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Cookie, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -11,15 +14,22 @@ import database
 import jobs
 import resume
 from agent import reply_to
+from analytics import build_report
+from review import review_reply
 
 app = FastAPI()
-PAGE = Path(__file__).parent / "static" / "index.html"
+PAGES = Path(__file__).parent / "static"
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 database.create_tables()
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     chat_id: str | None = None  # empty means "start a new chat"
+
+
+class Feedback(BaseModel):
+    feedback: Literal["happy", "neutral", "not_happy"]
 
 
 def check_user(user_id, chat_id):
@@ -32,7 +42,17 @@ def check_user(user_id, chat_id):
 
 def ai_failed(error):
     print("Gemini error:", error)  # shows the reason in the terminal
+    database.save_error("Gemini", f"{type(error).__name__} {getattr(error, 'code', '')}".strip())
     return HTTPException(status_code=502, detail="The AI could not reply. Please try again.")
+
+
+def save_and_show(user_id, chat_id, question, reply, start, background):
+    """Save the turn, review it after the reply is sent, and return the chat to the page."""
+    seconds = time.time() - start
+    print(f"Replied in {seconds:.1f} seconds")
+    chat_id, reply_id = database.save_turn(user_id, chat_id, question, reply, seconds)
+    background.add_task(review_reply, chat_id, reply_id)
+    return view(chat_id)
 
 
 def view(chat_id):
@@ -41,7 +61,7 @@ def view(chat_id):
 
 @app.get("/")
 def home(user_id: str = Cookie("")):
-    page = FileResponse(PAGE)
+    page = FileResponse(PAGES / "index.html")
     if not re.fullmatch("[0-9a-f]{32}", user_id):
         # A cookie is a small note the browser keeps. It lets us recognise the same person later.
         page.set_cookie("user_id", database.new_id(), max_age=365 * 24 * 3600, httponly=True, samesite="lax")
@@ -60,21 +80,21 @@ def open_chat(chat_id: str, user_id: str = Cookie("")):
 
 
 @app.post("/chat")
-def chat(request: ChatRequest, user_id: str = Cookie("")):
+def chat(request: ChatRequest, background: BackgroundTasks, user_id: str = Cookie("")):
     """Someone sent a message."""
     check_user(user_id, request.chat_id)
     past_messages = database.get_messages(request.chat_id) if request.chat_id else []
     start = time.time()
     try:
-        reply, found_jobs, usage = reply_to(request.message, past_messages, database.get_profile(user_id))
+        reply = reply_to(request.message, past_messages, database.get_profile(user_id))
     except Exception as error:
         raise ai_failed(error)
-    print(f"Replied in {time.time() - start:.1f} seconds")
-    return view(database.save_turn(user_id, request.chat_id, request.message, reply, found_jobs, usage))
+    return save_and_show(user_id, request.chat_id, request.message, reply, start, background)
 
 
 @app.post("/resume")
-def upload_resume(file: UploadFile = File(), chat_id: str | None = Form(None), user_id: str = Cookie("")):
+def upload_resume(background: BackgroundTasks, file: UploadFile = File(), chat_id: str | None = Form(None),
+                  user_id: str = Cookie("")):
     """Someone uploaded a resume."""
     check_user(user_id, chat_id)
     start = time.time()
@@ -87,10 +107,34 @@ def upload_resume(file: UploadFile = File(), chat_id: str | None = Form(None), u
         raise HTTPException(status_code=422, detail=str(problem))
     except Exception as error:
         raise ai_failed(error)
-    print(f"Resume answered in {time.time() - start:.1f} seconds")
 
-    reply = (f"Thanks! Here is what I found in your resume:\n- Skills: {', '.join(profile['skills'])}\n"
-             f"- Years of work experience: {profile['years']:g}\n"
-             f"- Qualifications: {', '.join(profile['qualifications']) or 'none listed'}\n\n{message}")
-    question = f"📄 {(file.filename or 'resume')[:80]}"
-    return view(database.save_turn(user_id, chat_id, question, reply, found_jobs, [resume_usage] + job_usage))
+    text = (f"Thanks! Here is what I found in your resume:\n- Skills: {', '.join(profile['skills'])}\n"
+            f"- Years of work experience: {profile['years']:g}\n"
+            f"- Qualifications: {', '.join(profile['qualifications']) or 'none listed'}\n\n{message}")
+    trace = [{"tool": "read_resume", "input": "the uploaded file", "found": f"{len(profile['skills'])} skills"},
+             {"tool": "search_jobs_by_resume", "input": "the uploaded resume", "found": message}]
+    reply = {"text": text, "jobs": found_jobs, "usage": [resume_usage] + job_usage, "trace": trace}
+    return save_and_show(user_id, chat_id, f"📄 {(file.filename or 'resume')[:80]}", reply, start, background)
+
+
+@app.post("/feedback/{message_id}")
+def give_feedback(message_id: str, body: Feedback, user_id: str = Cookie("")):
+    """Someone tapped Happy, Neutral or Not happy."""
+    if not database.save_feedback(user_id, message_id, body.feedback):
+        raise HTTPException(status_code=404, detail="Message not found.")
+    return {"saved": True}
+
+
+@app.get("/dashboard")
+def dashboard():
+    return FileResponse(PAGES / "dashboard.html")
+
+
+@app.get("/report")
+def report(password: str = Header("", alias="X-Password")):
+    """The numbers behind the dashboard. Chats are private, so this needs a password."""
+    if not DASHBOARD_PASSWORD:
+        raise HTTPException(status_code=503, detail="Add DASHBOARD_PASSWORD to the .env file first.")
+    if not hmac.compare_digest(password.encode(), DASHBOARD_PASSWORD.encode()):
+        raise HTTPException(status_code=401, detail="That password is not correct.")
+    return build_report()

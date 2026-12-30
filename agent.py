@@ -41,10 +41,11 @@ TOOLS = types.Tool(function_declarations=[
 
 
 def run_search(question):
-    """Tool 1: look in the Knowledge Base."""
+    """Tool 1: look in the Knowledge Base. Returns the text for Gemini, and the titles for our records."""
     sections = search(question)
-    print("Searched for:", ascii(question), "->", [section["title"] for section in sections])
-    return "\n\n".join(f"{section['title']}\n{section['text']}" for section in sections) or "Nothing found."
+    titles = "; ".join(section["title"] for section in sections) or "nothing"
+    print("Searched for:", ascii(question), "->", titles)
+    return "\n\n".join(f"{section['title']}\n{section['text']}" for section in sections) or "Nothing found.", titles
 
 
 def as_history(message):
@@ -56,10 +57,13 @@ def as_history(message):
 
 
 def reply_to(question, past_messages, profile):
-    """Returns the reply, the jobs to show (if any), and the tokens used at each step."""
+    """Returns the reply text, the jobs to show, the tokens used, and a trace (the story of what the agent did)."""
     conversation = [as_history(message) for message in past_messages[-MEMORY:]]
     conversation.append(types.Content(role="user", parts=[types.Part(text=question)]))
-    usage, found_jobs = [], []
+    usage, found_jobs, trace = [], [], []
+
+    def finish(text):
+        return {"text": text, "jobs": found_jobs, "usage": usage, "trace": trace}
 
     for round_number in range(1, MAX_ROUNDS + 1):
         last_round = round_number == MAX_ROUNDS
@@ -77,29 +81,35 @@ def reply_to(question, past_messages, profile):
         calls = response.function_calls or []
         usage.append(count_usage("Choosing a tool" if calls else "Writing the reply", response))
         if not calls:
-            return response.text or "Sorry, I couldn't answer that.", found_jobs, usage
+            return finish(response.text or "Sorry, I couldn't answer that.")
 
         # Gemini asked for a tool. Run it and collect the results.
         results, messages = [], []
         for call in calls:
             inputs = call.args or {}
             if call.name == "search_knowledge_base":
-                result = run_search(inputs.get("question") or question)
+                searched_for = inputs.get("question") or question
+                result, found = run_search(searched_for)
             else:
+                searched_for = inputs.get("keyword") or question
                 if call.name == "search_jobs_by_resume":
+                    searched_for = "the uploaded resume"
                     message, new_jobs, job_usage = jobs.for_resume(profile)
                 else:
-                    message, new_jobs, job_usage = jobs.for_keyword(inputs.get("keyword") or question, profile)
-                found_jobs, usage = found_jobs + new_jobs, usage + job_usage
+                    message, new_jobs, job_usage = jobs.for_keyword(searched_for, profile)
+                found_jobs += new_jobs
+                usage += job_usage
+                found = message
                 messages.append(message)
                 result = f"{message} {[job['title'] for job in new_jobs]} (the app shows these jobs below your reply)"
+            trace.append({"tool": call.name, "input": searched_for, "found": found})
             results.append(types.Part(function_response=types.FunctionResponse(
                 id=call.id, name=call.name, response={"result": result})))
 
         if len(messages) == len(calls):  # only jobs were asked for, so the reply is ready
-            return "\n\n".join(messages), found_jobs, usage
+            return finish("\n\n".join(messages))
 
         conversation.append(response.candidates[0].content)
         conversation.append(types.Content(role="user", parts=results))
 
-    return "Sorry, I couldn't answer that.", found_jobs, usage
+    return finish("Sorry, I couldn't answer that.")
