@@ -50,7 +50,7 @@ def load_sections():
             main_title = title
         if body.strip():
             sections.append({"title": title, "text": body.strip(),
-                             "title_words": set(get_words(title)), "words": set(get_words(title + " " + body))})
+                             "title_words": set(get_words(heading)), "words": set(get_words(title + " " + body))})
     return sections
 
 
@@ -59,7 +59,9 @@ SECTIONS = load_sections()  # done once, when the app starts
 
 def search(question, limit=5):
     """Return the sections that best match the question, best first."""
-    words = set(get_words(question))
+    # Almost every section is about Alumnx, so its name doesn't help us choose one.
+    topic = re.sub(r"alumnx( ai)?( labs?)?", " ", question.lower())
+    words = set(get_words(topic) or get_words(question))
     for word in list(words):
         words.update(get_words(SAME_MEANING.get(word, "")))
 
