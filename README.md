@@ -1,0 +1,1 @@
+# alumnx-ai-assistant
