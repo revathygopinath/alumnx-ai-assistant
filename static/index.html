@@ -30,11 +30,18 @@
     .user { align-self: flex-end; background: #d9fdd3; }
     .bot { align-self: flex-start; background: white; }
     .bubble time { display: block; font-size: 11px; color: #5b6970; text-align: right; }
+    .job { margin-top: 8px; padding: 10px 12px; border: 1px solid #d9dee0; border-radius: 8px; white-space: normal; font-size: 14px; }
+    .job strong { font-size: 15px; }
+    .job span { float: right; margin-left: 10px; color: #008069; font-weight: 600; }
+    .job p { margin: 4px 0; }
+    .job .small { color: #5b6970; }
+    a { color: #0a6ebd; }
     details { margin-top: 4px; font-size: 12px; color: #5b6970; white-space: normal; }
     summary { cursor: pointer; }
     td, th { padding: 2px 10px 2px 0; text-align: left; font-weight: normal; }
     form { display: flex; gap: 8px; padding: 10px; background: #f0f2f5; }
     input { flex: 1; min-width: 0; padding: 12px 16px; border: none; border-radius: 20px; font-size: 15px; }
+    #attach { width: 44px; border: none; border-radius: 50%; background: none; font-size: 20px; }
     #send { padding: 0 20px; border: none; border-radius: 20px; background: #008069; color: white; font-size: 15px; }
     button:disabled { opacity: 0.5; }
 
@@ -64,6 +71,8 @@
       </header>
       <div id="messages" aria-live="polite"></div>
       <form id="form">
+        <input id="file" type="file" accept=".pdf,.docx" hidden>
+        <button id="attach" type="button" title="Upload resume (PDF or Word)" aria-label="Upload resume">📎</button>
         <input id="input" placeholder="Type a message" aria-label="Message" autocomplete="off" maxlength="2000">
         <button id="send">Send</button>
       </form>
@@ -112,9 +121,25 @@
     }
 
     // --- Showing messages ---
+    function jobCard(job) {
+      const card = make("div", "", "job");
+      if (job.score) card.append(make("span", job.score + "% fit"));
+      card.append(make("strong", job.title));
+      card.append(make("p", [job.company, job.location, job.experience].filter(Boolean).join(" · "), "small"));
+      if (job.reason) card.append(make("p", job.reason));
+      if (job.missing_skills?.length) card.append(make("p", "Skills to add: " + job.missing_skills.join(", "), "small"));
+      const link = make("a", "View job");
+      link.href = job.link;
+      link.target = "_blank";
+      link.rel = "noopener";
+      card.append(link);
+      return card;
+    }
+
     function addBubble(text, who, message) {
       const bubble = make("div", text, "bubble " + who);
       if (message) {
+        bubble.append(...message.jobs.map(jobCard));
         bubble.append(make("time", new Date(message.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })));
         if (message.usage.length) bubble.append(usageDetails(message.usage));
       }
@@ -136,7 +161,7 @@
       chatId = null;
       messages.replaceChildren();
       find("total").textContent = "";
-      addBubble("Hi! I'm the Alumnx AI Assistant. How can I help you?", "bot");
+      addBubble("Hi! I'm the Alumnx AI Assistant. Ask me about Alumnx, or tap 📎 to upload your resume (PDF or Word) and see jobs that fit you. I don't keep your file.", "bot");
       document.body.classList.remove("show-list");
       showList();
       input.focus();
@@ -163,28 +188,42 @@
       }
     }
 
-    // --- Sending a message ---
-    find("form").addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const text = input.value.trim();
-      if (!text || busy) return;
-
-      busy = find("send").disabled = true;
-      input.value = "";
+    // --- Sending a message or a resume ---
+    async function send(text, waitingText, path, options) {
+      if (busy) return;
+      busy = find("send").disabled = find("attach").disabled = true;
       addBubble(text, "user");
-      const waiting = addBubble("typing...", "bot");
+      const waiting = addBubble(waitingText, "bot");
       try {
-        showChat(await ask("/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text, chat_id: chatId })
-        }));
+        showChat(await ask(path, { method: "POST", ...options }));
       } catch (error) {
         waiting.textContent = error.message;
       }
-      busy = find("send").disabled = false;
+      busy = find("send").disabled = find("attach").disabled = false;
       input.focus();
+    }
+
+    find("form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const text = input.value.trim();
+      if (!text || busy) return;
+      input.value = "";
+      send(text, "typing...", "/chat", {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text, chat_id: chatId })
+      });
     });
+
+    find("attach").onclick = () => find("file").click();
+    find("file").onchange = () => {
+      const file = find("file").files[0];
+      if (!file) return;
+      const form = new FormData();
+      form.append("file", file);
+      if (chatId) form.append("chat_id", chatId);
+      find("file").value = "";
+      send("📄 " + file.name, "Reading your resume and looking for jobs...", "/resume", { body: form });
+    };
 
     find("new").onclick = newChat;
     find("menu").onclick = () => document.body.classList.add("show-list");
