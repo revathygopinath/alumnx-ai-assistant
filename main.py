@@ -24,7 +24,11 @@ ONLINE = bool(os.getenv("VERCEL"))  # Vercel, the website host, sets this by its
 # Limits that protect the Gemini credit, because anyone with the link can use the app.
 DAILY_LIMIT_PER_PERSON = 40
 DAILY_LIMIT_FOR_EVERYONE = 200
-database.create_tables()
+SETTINGS = ["GEMINI_FDE_TALENT_HUNT_KEY", "ALUMNX_MCP_URL", "DASHBOARD_PASSWORD", "DATABASE_URL"]
+try:
+    database.create_tables()
+except Exception as error:  # let the website start anyway, so /health can show the problem
+    print("Database problem:", type(error).__name__)
 
 
 class ChatRequest(BaseModel):
@@ -77,6 +81,15 @@ def home(user_id: str = Cookie("")):
         page.set_cookie("user_id", database.new_id(), max_age=365 * 24 * 3600, httponly=True,
                         samesite="lax", secure=ONLINE)
     return page
+
+
+@app.get("/health")
+def health():
+    """Shows if the website is set up correctly. It never shows the secret values, only if each one is there."""
+    return {"settings": {name: "ok" if os.getenv(name, "").strip() else "MISSING" for name in SETTINGS},
+            "saving_in": "online database" if database.ONLINE else "a file on this computer",
+            "address_looks_right": database.DATABASE_URL.startswith(("postgresql://", "postgres://")),
+            "saving_problem": database.problem()}
 
 
 @app.get("/chats")

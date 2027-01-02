@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 FILE = Path(__file__).parent / "db.sqlite3"
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip("'\"")
 ONLINE = bool(DATABASE_URL)
 
 if ONLINE:
@@ -24,7 +24,7 @@ if ONLINE:
 
     # A few connections are kept open and shared, because opening a new one each time is slow.
     # Each one is checked before use, because the online database goes to sleep when nobody uses it.
-    POOL = ConnectionPool(DATABASE_URL, min_size=1, max_size=5, timeout=30, open=True,
+    POOL = ConnectionPool(DATABASE_URL, min_size=1, max_size=5, timeout=15, open=True,
                           check=ConnectionPool.check_connection,
                           kwargs={"row_factory": dict_row, "prepare_threshold": None})
 
@@ -103,6 +103,14 @@ def create_tables():
             for name, kind in NEW_COLUMNS.items():
                 if name not in existing:
                     run(connection, f"ALTER TABLE messages ADD COLUMN {name} {kind}")
+
+
+def problem():
+    """Try a harmless write. Returns None if saving works, or the name of the error."""
+    try:
+        write("DELETE FROM errors WHERE id = ''")
+    except Exception as error:
+        return type(error).__name__
 
 
 # --- Chats ---
