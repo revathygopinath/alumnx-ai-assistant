@@ -11,7 +11,7 @@ from pypdf import PdfReader
 
 from gemini import fill_form
 
-MAX_SIZE = 5 * 1024 * 1024  # 5 MB
+MAX_SIZE = 4 * 1024 * 1024  # 4 MB, because the website host accepts up to 4.5 MB
 MAX_TEXT = 20_000           # letters; far more than a normal resume
 
 INSTRUCTIONS = """Fill in the form from this resume, for matching the person to jobs.
@@ -49,7 +49,7 @@ def read_word(data):
 def read_file(name, data):
     """Get the text out of a PDF or Word file."""
     if len(data) > MAX_SIZE:
-        raise ResumeError("That file is bigger than 5 MB. Please upload a smaller one.")
+        raise ResumeError("That file is bigger than 4 MB. Please upload a smaller one.")
     name = name.lower()
     if name.endswith(".doc"):
         raise ResumeError("That is an old Word format. Please save it as .docx or PDF and try again.")

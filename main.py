@@ -20,7 +20,7 @@ from review import review_reply
 app = FastAPI()
 PAGES = Path(__file__).parent / "static"
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
-ONLINE = bool(os.getenv("RENDER"))  # Render, the website host, sets this by itself
+ONLINE = bool(os.getenv("VERCEL"))  # Vercel, the website host, sets this by itself
 # Limits that protect the Gemini credit, because anyone with the link can use the app.
 DAILY_LIMIT_PER_PERSON = 40
 DAILY_LIMIT_FOR_EVERYONE = 200
