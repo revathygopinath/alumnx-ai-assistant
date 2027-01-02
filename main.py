@@ -20,6 +20,10 @@ from review import review_reply
 app = FastAPI()
 PAGES = Path(__file__).parent / "static"
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
+ONLINE = bool(os.getenv("RENDER"))  # Render, the website host, sets this by itself
+# Limits that protect the Gemini credit, because anyone with the link can use the app.
+DAILY_LIMIT_PER_PERSON = 40
+DAILY_LIMIT_FOR_EVERYONE = 200
 database.create_tables()
 
 
@@ -38,6 +42,12 @@ def check_user(user_id, chat_id):
         raise HTTPException(status_code=400, detail="Please refresh the page and try again.")
     if chat_id and not database.owns_chat(user_id, chat_id):
         raise HTTPException(status_code=404, detail="Chat not found.")
+
+
+def check_limit(user_id):
+    if (database.count_today(user_id) >= DAILY_LIMIT_PER_PERSON
+            or database.count_today() >= DAILY_LIMIT_FOR_EVERYONE):
+        raise HTTPException(status_code=429, detail="Today's message limit is reached. Please come back tomorrow.")
 
 
 def ai_failed(error):
@@ -64,7 +74,8 @@ def home(user_id: str = Cookie("")):
     page = FileResponse(PAGES / "index.html")
     if not re.fullmatch("[0-9a-f]{32}", user_id):
         # A cookie is a small note the browser keeps. It lets us recognise the same person later.
-        page.set_cookie("user_id", database.new_id(), max_age=365 * 24 * 3600, httponly=True, samesite="lax")
+        page.set_cookie("user_id", database.new_id(), max_age=365 * 24 * 3600, httponly=True,
+                        samesite="lax", secure=ONLINE)
     return page
 
 
@@ -83,6 +94,7 @@ def open_chat(chat_id: str, user_id: str = Cookie("")):
 def chat(request: ChatRequest, background: BackgroundTasks, user_id: str = Cookie("")):
     """Someone sent a message."""
     check_user(user_id, request.chat_id)
+    check_limit(user_id)
     past_messages = database.get_messages(request.chat_id) if request.chat_id else []
     start = time.time()
     try:
@@ -97,6 +109,7 @@ def upload_resume(background: BackgroundTasks, file: UploadFile = File(), chat_i
                   user_id: str = Cookie("")):
     """Someone uploaded a resume."""
     check_user(user_id, chat_id)
+    check_limit(user_id)
     start = time.time()
     try:
         text = resume.read_file(file.filename or "", file.file.read(resume.MAX_SIZE + 1))

@@ -1,12 +1,32 @@
-"""Saves everything in one file: chats, tokens, feedback and errors."""
+"""Saves chats, tokens, feedback and errors.
+
+On your laptop everything goes in one file, db.sqlite3.
+Online, DATABASE_URL is set, so the same code saves in a Postgres database and nothing is lost on a restart.
+"""
 import json
+import os
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+load_dotenv()
 FILE = Path(__file__).parent / "db.sqlite3"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+ONLINE = bool(DATABASE_URL)
+
+if ONLINE:
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    # A few connections are kept open and shared, because opening a new one each time is slow.
+    # Each one is checked before use, because the online database goes to sleep when nobody uses it.
+    POOL = ConnectionPool(DATABASE_URL, min_size=1, max_size=5, timeout=30, open=True,
+                          check=ConnectionPool.check_connection,
+                          kwargs={"row_factory": dict_row, "prepare_threshold": None})
 
 TABLES = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -15,7 +35,7 @@ CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, chat_id TEXT, role TEXT, text TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS usage (
     id TEXT PRIMARY KEY, chat_id TEXT, message_id TEXT, step TEXT, model TEXT,
-    input_tokens INTEGER, output_tokens INTEGER, cost REAL, created_at TEXT);
+    input_tokens INTEGER, output_tokens INTEGER, cost DOUBLE PRECISION, created_at TEXT);
 CREATE TABLE IF NOT EXISTS profiles (
     user_id TEXT PRIMARY KEY, profile TEXT);
 CREATE TABLE IF NOT EXISTS errors (
@@ -26,7 +46,7 @@ CREATE TABLE IF NOT EXISTS errors (
 NEW_COLUMNS = {
     "jobs": "TEXT DEFAULT '[]'",   # job cards shown with the reply
     "trace": "TEXT DEFAULT '[]'",  # which tools the agent used, and what they found
-    "seconds": "REAL",             # how long the reply took
+    "seconds": "DOUBLE PRECISION",  # how long the reply took
     "feedback": "TEXT",            # Human Provided: the button the user tapped
     "mood": "TEXT",                # AI Evaluated: the mood Gemini estimated
     "mood_reason": "TEXT",
@@ -43,29 +63,46 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+@contextmanager
 def connect():
-    connection = sqlite3.connect(FILE, timeout=15)
-    connection.row_factory = sqlite3.Row  # lets us read columns by name
-    return connection
+    """Open the database. Everything inside one "with connect()" is saved together, or not at all."""
+    if ONLINE:
+        with POOL.connection() as connection:
+            yield connection
+    else:
+        with closing(sqlite3.connect(FILE, timeout=15)) as connection, connection:
+            connection.row_factory = sqlite3.Row  # lets us read columns by name
+            yield connection
+
+
+def run(connection, sql, values=()):
+    """SQLite marks the blanks in a command with ?, and Postgres marks them with %s."""
+    return connection.execute(sql.replace("?", "%s") if ONLINE else sql, values)
 
 
 def read(sql, values=()):
-    with closing(connect()) as connection:
-        return [dict(row) for row in connection.execute(sql, values)]
+    with connect() as connection:
+        return [dict(row) for row in run(connection, sql, values)]
 
 
 def write(sql, values=()):
-    with closing(connect()) as connection, connection:
-        return connection.execute(sql, values).rowcount  # how many rows changed
+    with connect() as connection:
+        return run(connection, sql, values).rowcount  # how many rows changed
 
 
 def create_tables():
-    with closing(connect()) as connection, connection:
-        connection.executescript(TABLES)
-        existing = [row["name"] for row in connection.execute("PRAGMA table_info(messages)")]
-        for name, kind in NEW_COLUMNS.items():
-            if name not in existing:
-                connection.execute(f"ALTER TABLE messages ADD COLUMN {name} {kind}")
+    with connect() as connection:
+        for table in TABLES.split(";"):
+            if table.strip():
+                run(connection, table)
+        if ONLINE:
+            for name, kind in NEW_COLUMNS.items():
+                run(connection, f"ALTER TABLE messages ADD COLUMN IF NOT EXISTS {name} {kind}")
+        else:
+            existing = [row["name"] for row in run(connection, "PRAGMA table_info(messages)")]
+            for name, kind in NEW_COLUMNS.items():
+                if name not in existing:
+                    run(connection, f"ALTER TABLE messages ADD COLUMN {name} {kind}")
 
 
 # --- Chats ---
@@ -101,19 +138,30 @@ def usage_row(chat_id, message_id, row):
 def save_turn(user_id, chat_id, question, reply, seconds):
     """Save the question and the reply together. Starts a new chat if needed."""
     reply_id = new_id()
-    with closing(connect()) as connection, connection:  # all of it is saved, or none of it
+    with connect() as connection:  # all of it is saved, or none of it
         if chat_id is None:
             chat_id = new_id()
-            connection.execute("INSERT INTO chats VALUES (?, ?, ?, ?)", (chat_id, user_id, question[:50], now()))
-        connection.execute("INSERT INTO messages (id, chat_id, role, text, created_at) VALUES (?, ?, ?, ?, ?)",
-                           (new_id(), chat_id, "user", question, now()))
-        connection.execute("INSERT INTO messages (id, chat_id, role, text, jobs, trace, seconds, created_at) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (reply_id, chat_id, "bot", reply["text"], json.dumps(reply["jobs"]),
-                            json.dumps(reply["trace"]), seconds, now()))
-        connection.executemany(USAGE_SQL, [usage_row(chat_id, reply_id, row) for row in reply["usage"]])
-        connection.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now(), chat_id))
+            run(connection, "INSERT INTO chats VALUES (?, ?, ?, ?)", (chat_id, user_id, question[:50], now()))
+        run(connection, "INSERT INTO messages (id, chat_id, role, text, created_at) VALUES (?, ?, ?, ?, ?)",
+            (new_id(), chat_id, "user", question, now()))
+        run(connection, "INSERT INTO messages (id, chat_id, role, text, jobs, trace, seconds, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (reply_id, chat_id, "bot", reply["text"], json.dumps(reply["jobs"]),
+             json.dumps(reply["trace"]), seconds, now()))
+        for row in reply["usage"]:
+            run(connection, USAGE_SQL, usage_row(chat_id, reply_id, row))
+        run(connection, "UPDATE chats SET updated_at = ? WHERE id = ?", (now(), chat_id))
     return chat_id, reply_id
+
+
+def count_today(user_id=None):
+    """How many questions were asked today (UTC), by one person or by everyone."""
+    sql = ("SELECT COUNT(*) AS total FROM messages JOIN chats ON chats.id = messages.chat_id "
+           "WHERE messages.role = 'user' AND messages.created_at >= ?")
+    today = now()[:10]
+    if user_id:
+        return read(sql + " AND chats.user_id = ?", (today, user_id))[0]["total"]
+    return read(sql, (today,))[0]["total"]
 
 
 # --- Feedback and mood. They are kept in separate columns, so one never replaces the other ---
